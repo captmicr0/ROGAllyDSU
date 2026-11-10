@@ -18,6 +18,7 @@ import threading
 import time
 import zlib
 from dataclasses import dataclass
+from logging.handlers import QueueHandler
 
 LOG = logging.getLogger('ally_dsu')
 VERSION = 1001
@@ -93,8 +94,13 @@ def motion_packet(server_id: int, sequence: int, timestamp_us: int, motion: Moti
     return result
 
 
-def _sensor_worker(shared, stop, hz, accel, gyro, sensitivity, accel_sensitivity, axes, pitch_sign):
+def _sensor_worker(shared, stop, hz, accel, gyro, sensitivity, accel_sensitivity, axes, pitch_sign, log_queue=None):
     """Separate OS PROCESS: blocked WinRT calls cannot stall the UDP server."""
+    if log_queue is not None:
+        root = logging.getLogger()
+        root.handlers.clear()
+        root.addHandler(QueueHandler(log_queue))
+        root.setLevel(logging.INFO)
     try:
         from winsdk.windows.devices.sensors import Gyrometer, Accelerometer
         g = Gyrometer.get_default() if gyro else None
@@ -167,12 +173,13 @@ class WindowsSensors:
     """WinRT runs in its own PROCESS so a blocking sensor poll cannot stall UDP."""
 
     def __init__(self, hz=125, *, accel=True, gyro=True,
-                 sensitivity=1.0, accel_sensitivity=1.0, axes='original', pitch_sign=-1.0):
+                 sensitivity=1.0, accel_sensitivity=1.0, axes='original',
+                 pitch_sign=-1.0, log_queue=None):
         self.ctx = mp.get_context('spawn')
         # Six floats, successful reading count, last reading monotonic time.
         self.shared = self.ctx.Array('d', [0.0] * 8, lock=True)
         self.stop_event = self.ctx.Event()
-        self.options = (hz, accel, gyro, sensitivity, accel_sensitivity, axes, pitch_sign)
+        self.options = (hz, accel, gyro, sensitivity, accel_sensitivity, axes, pitch_sign, log_queue)
         self.process = None
 
     def start(self):
@@ -232,35 +239,28 @@ class DSUServer:
         self.clients = {}  # (IP, port) -> (last_seen_monotonic, client_id)
         self._stop = threading.Event()
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        # Windows maps an ICMP 'port unreachable' (e.g. after Yuzu's Test
-        # Server closes its temporary UDP socket) to WSAECONNRESET on a
-        # subsequent recvfrom(). Disable that behavior on this UDP socket.
         if os.name == 'nt':
             try:
-                # Disable Windows UDP connection-reset errors.
-                # Use Winsock directly because Python's socket.ioctl()
-                # does not support SIO_UDP_CONNRESET.
+                # WSAIoctl(SIO_UDP_CONNRESET, FALSE) avoids WinError 10054 when
+                # an emulator closes its temporary "Test Server" UDP port.
                 import ctypes
-
-                SIO_UDP_CONNRESET = 0x9800000C
-                disabled = ctypes.c_ulong(0)
-                bytes_returned = ctypes.c_ulong(0)
-
-                result = ctypes.windll.ws2_32.WSAIoctl(
-                    self.sock.fileno(),
-                    SIO_UDP_CONNRESET,
-                    ctypes.byref(disabled),
-                    ctypes.sizeof(disabled),
-                    None,
-                    0,
-                    ctypes.byref(bytes_returned),
-                    None,
-                    None,
-                )
-
-                if result != 0:
-                    raise ctypes.WinError()
-            except OSError as exc:
+                from ctypes import wintypes
+                ws2 = ctypes.WinDLL('Ws2_32', use_last_error=True)
+                ioctl = ws2.WSAIoctl
+                ioctl.argtypes = [ctypes.c_size_t, wintypes.DWORD,
+                                  ctypes.c_void_p, wintypes.DWORD,
+                                  ctypes.c_void_p, wintypes.DWORD,
+                                  ctypes.POINTER(wintypes.DWORD),
+                                  ctypes.c_void_p, ctypes.c_void_p]
+                ioctl.restype = ctypes.c_int
+                disabled = wintypes.DWORD(0)
+                returned = wintypes.DWORD(0)
+                if ioctl(self.sock.fileno(), 0x9800000C,
+                         ctypes.byref(disabled), ctypes.sizeof(disabled),
+                         None, 0, ctypes.byref(returned), None, None) != 0:
+                    LOG.warning('WSAIoctl(SIO_UDP_CONNRESET) failed with Winsock error %d',
+                                ws2.WSAGetLastError())
+            except (OSError, ValueError) as exc:
                 LOG.warning('Could not disable UDP connection resets: %s', exc)
         self.sock.bind((host, port))
         self.sock.setblocking(False)

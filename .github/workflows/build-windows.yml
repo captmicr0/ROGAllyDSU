@@ -37,28 +37,26 @@ jobs:
 
       - name: Run DSU protocol tests
         shell: pwsh
-        run: python -m unittest -v test_ally_dsu
+        run: python -m unittest -v test_ally_dsu test_motion_mapping
 
       - name: Build self-contained executable
         shell: pwsh
         run: |
-          python -m PyInstaller --noconfirm --clean --onefile --console `
+          python -m PyInstaller --noconfirm --clean --onefile --windowed `
             --name ROGAllyDSU `
             --paths . `
             --collect-all winsdk `
             frozen_entry.py
 
-      - name: Test packaged executable (help output)
-        shell: pwsh
-        run: .\dist\ROGAllyDSU.exe --help
-
-      - name: Test packaged UDP server (demo mode)
+      - name: Test standalone GUI with simulated motion and DSU protocol probe
         shell: pwsh
         run: |
-          $server = Start-Process -FilePath (Resolve-Path .\dist\ROGAllyDSU.exe) -ArgumentList '--demo', '--status-interval', '2' -PassThru
+          # The GitHub runner has no Ally gyroscope. --demo supplies fake data.
+          # PyInstaller --windowed ensures no extra console window opens.
+          $server = Start-Process -FilePath (Resolve-Path .\dist\ROGAllyDSU.exe) -ArgumentList '--demo' -PassThru
           try {
-            Start-Sleep -Seconds 5
-            if ($server.HasExited) { throw "Packaged DSU server exited early with $($server.ExitCode)" }
+            Start-Sleep -Seconds 6
+            if ($server.HasExited) { throw "Packaged GUI exited early with $($server.ExitCode)" }
             python probe_dsu.py --seconds 4
             if ($LASTEXITCODE -ne 0) { throw "DSU probe exited with code $LASTEXITCODE" }
           }
@@ -72,19 +70,15 @@ jobs:
           New-Item -ItemType Directory -Force release | Out-Null
           Copy-Item dist\ROGAllyDSU.exe release\ROGAllyDSU.exe
           @'
-          ROG Ally DSU - standalone Windows x64
+          ROG Ally DSU - standalone GUI for Windows x64
 
-          Double-click ROGAllyDSU.exe on the ROG Ally.
-          No Python installation is required.
-          PadTest/DSU client: 127.0.0.1:26760 (slot 0).
-          Leave the console open while using motion input.
-          Options (from a terminal):
-            ROGAllyDSU.exe --help
-            ROGAllyDSU.exe --send-rate 250
-            ROGAllyDSU.exe --host 0.0.0.0
-
-          The Windows gyro worker remains an independent process.
-          The main UDP process sends continuously when subscribed.
+          Double-click ROGAllyDSU.exe. No Python installation required.
+          The GUI includes the live DSU log (no console window).
+          Map any gyro axis to pitch/yaw/roll or any accelerometer axis
+          to accel X/Y/Z; invert and scale each output independently.
+          Apply Mapping changes live; Save Settings to persist.
+          Connect emulators to 127.0.0.1:26760, slot 0.
+          The WinRT sensor remains isolated in a separate process.
           '@ | Set-Content -Path release\README.txt
           Compress-Archive -Path release\* -DestinationPath ROGAllyDSU-Windows-x64.zip -Force
 

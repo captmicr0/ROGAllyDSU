@@ -1,18 +1,32 @@
-# ROG Ally DSU Motion Server
+# ROG Ally DSU — GUI edition
 
-Standalone Python implementation of the DSU/Cemuhook UDP v1001 protocol. **Version 2: sensor polling now executes in a dedicated OS process to avoid WinRT-induced UDP stalls.** Shares the Windows accelerometer and gyrometer with emulators and DSU-compatible applications. It does not emulate a virtual gamepad; controller buttons still come from the normal Windows input system.
+A standalone Windows DSU/Cemuhook gyroscope server for the ROG Ally. The GUI replaces the separate console window and embeds the live log. It retains the separate WinRT sensor process so UDP packets continue streaming even when the Ally isn't moving.
 
-## Setup on ROG Ally (Windows)
+## Install (no Python)
 
-1. Install Python 3.10+ (Python 3.12 is fine).
-2. In PowerShell or Command Prompt: `py -m pip install winsdk`
-3. Run `Start_AllyDSU.bat` or `py ally_dsu.py` from this folder.
-4. In your emulator or PadTest, configure DSU / Cemuhook / UDP input at **127.0.0.1**, port **26760**, controller **slot 0**. Only one DSU server can bind the port at a time.
-5. To verify UDP and actual streaming, open a second command prompt in the folder and run `py probe_dsu.py --seconds 5`.
+Download **ROGAllyDSU.exe** from [Releases](https://github.com/captmicr0/ROGAllyDSU/releases) after GitHub Actions builds this update. Double-click the EXE. The GUI starts the server automatically. Point Eden/Yuzu/PadTest/Dolphin to **127.0.0.1:26760**, controller **slot 0**.
 
-**Default:** gyroscope + accelerometer enabled; 125 Hz sensor polling and UDP send rate; 15-second subscription expiry. The server sends *every frame* while subscribed, even when the gyro is stationary. The sender's clock is monotonic. Controller discovery replies are immediate.
+The executable is built by GitHub Actions on `windows-latest` with PyInstaller `--onefile --windowed`. This means there is **no additional console window** and no local Python installation requirement.
 
-**Network clients:** add `--host 0.0.0.0` and allow UDP port 26760 in Windows Firewall on your trusted private network. Keep the default localhost binding for same-device emulators.
+## GUI controls
+
+| Control | Function |
+|---|---|
+| Input sensor axis | Choose the source for each DSU output: Accel X/Y/Z for accelerometer outputs; Gyro X/Y/Z for Pitch, Yaw and Roll |
+| Reverse | Negate the selected source axis for that output; default reverses Pitch |
+| Axis sensitivity (×) | Multiply that output independently; e.g., `0.5` for half speed, `2` for double speed |
+| Overall sensitivity (×) | Multiply all six outputs, in addition to their individual sensitivities |
+| Apply mapping | Update mapping while the DSU server is running; no sensor worker restart required |
+| Save settings | Persist mappings, sensitivities and server settings to `%APPDATA%\ROGAllyDSU\settings.json` |
+| Reset mapping | Set Accel XYZ and Gyro XYZ to their direct mapping with reversed Pitch |
+| Start / Stop | Start or stop the UDP DSU server |
+| Server log | View sensor worker messages, client registration, UDP throughput, and errors inside the GUI |
+
+**Default gyro**: `Pitch = -Gyro X`, `Yaw = Gyro Y`, `Roll = Gyro Z`. **Default accelerometer**: direct XYZ. All individual and overall sensitivity multipliers default to `1.0`.
+
+Changing bind IP, port, send rate, poll rate or Demo requires stopping and starting the server. Changing mappings takes effect with **Apply mapping** even while the server is running.
+
+**Sensor reading units**: WinRT gyro degrees/s; acceleration g. To avoid mixing unlike units, accelerometer outputs select only accelerometer inputs and gyroscope outputs select only gyro inputs.
 
 ## Useful options
 
@@ -31,36 +45,30 @@ Standalone Python implementation of the DSU/Cemuhook UDP v1001 protocol. **Versi
 
 For example: `py ally_dsu.py --send-rate 250 --poll-rate 250 --verbose`
 
-## Troubleshooting
+## Build / development
 
-- If version and info replies appear but motion frames stay at zero in the probe, check the DSU subscription request and whether another server is running.
-- If `probe_dsu.py` reports ~125 Hz but PadTest disconnects, check its endpoint (127.0.0.1:26760), conflicting servers, Windows Firewall/security software, and PadTest compatibility.
-- The periodic log reports actual UDP packets/second, total sensor reads, and the age of the last available reading. **With one active client, UDP rate should stay around 125 packets/s while the Ally is perfectly still, even if sensor reads stop.** If the age is N/A, the Windows driver is not delivering readings. If the age steadily grows, investigate sensor/driver health.
-- The Windows sensor worker runs as a separate OS process; if a WinRT call blocks while stationary, the network sender continues using its last sensor values.
-- WinRT drivers may return the same cached sensor sample while stationary. This is normal: the UDP server still sends valid packets at the configured rate.
-- Some applications use different signs/axis conventions. This package preserves the **gyro mapping** from the original script by default. Axis calibration may still be needed per emulator.
-- This is not an Xbox controller input bridge. It intentionally advertises a motion-capable controller with neutral buttons and sticks. Use the Ally's normal controls separately.
+On Windows, for source execution:
 
-## Test without Windows
+```powershell
+py -m pip install winsdk
+py ally_gui.py
+```
 
-Run `python -m unittest -v` to verify protocol serialization, lengths, CRCs, discovery, subscriptions, continuous packets and expiry. Run `python ally_dsu.py --demo`, and in a second terminal run `python probe_dsu.py --seconds 5` to exercise the UDP flow.
+Run `py ally_gui.py --demo` to test the GUI and DSU transport without sensor hardware. To test the DSU protocol, run `py probe_dsu.py --seconds 5` in another terminal.
 
-## Implementation references
+Run tests:
 
-- Protocol specification: https://github.com/v1993/cemuhook-protocol/blob/master/README.md
-- Microsoft WinRT gyrometer: https://learn.microsoft.com/en-us/windows/uwp/devices-sensors/use-the-gyrometer
-- Windows sensor interval requirements: https://learn.microsoft.com/en-us/uwp/api/windows.devices.sensors.gyrometer.reportinterval
+```powershell
+py -m unittest -v test_ally_dsu test_motion_mapping
+```
 
-## Limits
+GitHub workflow `.github/workflows/build-windows.yml` builds the GUI as `ROGAllyDSU.exe`, uploads an Actions artifact ZIP, and publishes the standalone EXE directly to Releases on pushes to `main` (prereleases) and `v*` tags (versioned releases). The Windows runner uses `--demo` to test packaging and DSU traffic without a physical gyroscope.
 
-This was tested with a simulated sensor and a real UDP socket in the development environment, **not physically on an ROG Ally** or directly with PadTest. Actual Ally gyro access and PadTest interoperability require testing on your device. No background process or Windows service installation is performed.
+## Technical notes
 
-## Verifying the original stationary problem
-
-1. Launch `Start_AllyDSU.bat`, then start PadTest.
-2. Move the Ally once and then leave it completely still for 30 seconds.
-3. Look for `actual UDP rate=... packets/s`. With one PadTest subscriber this should stay near **125.0**, not collapse to 0.4 or 1.0.
-4. `sensor age` may grow during this period. This is fine for transport: old readings are deliberately repeated. If PadTest still shows no gyro despite a stable transmission rate, its interpretation of samples/timestamps should be investigated separately.
-5. If the child sensor process exits, its exit code appears in the periodic log and networking continues.
-
-The old process used two Python *threads* for WinRT and UDP. A blocking native WinRT call can prevent other Python threads from running. The new version uses separate *processes*, each with its own Python interpreter/GIL.
+- DSU server uses a UDP socket in a thread in the GUI process, and WinRT gyroscope/accelerometer reads occur in a separate spawned OS process.
+- Raw WinRT data is transferred through shared memory; the server applies the mapping from the GUI immediately before composing each DSU packet.
+- The GUI logs from both processes are delivered using a multiprocessing logging queue.
+- The `--pitch-sign` CLI flag remains available if running the original command-line server with `py ally_dsu.py`; the GUI provides the equivalent per-axis **Reverse** setting.
+- On Windows, UDP connection reset errors from emulator Test Server requests are suppressed/ignored.
+- This repository patch has been unit/integration tested on Linux with simulated sensors; the PyInstaller GUI build and hardware sensor access must be verified by its GitHub Windows job and then on an Ally.
